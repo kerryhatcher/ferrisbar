@@ -33,8 +33,13 @@ audit:
 
 # Verify the crate still builds on its declared MSRV (Cargo.toml's
 # rust-version), catching drift from dependency bumps.
+#
+# `--release-source rust-dist` fetches release metadata from static.rust-lang.org
+# rather than the default rust-changelog source (raw.githubusercontent.com). The
+# default source fails behind TLS-intercepting proxies such as Zscaler, because
+# cargo-msrv's HTTP client ignores the system trust store and CA env vars.
 msrv:
-    cargo msrv verify
+    cargo msrv verify --release-source rust-dist
 
 # Same as `msrv`, but under `--features analytics` — the plain `msrv` recipe
 # only ever checks the default build, so src/analytics/* and the `redb`
@@ -43,7 +48,7 @@ msrv:
 # after `--`, which is how this scopes the same MSRV-toolchain check to the
 # analytics feature instead of rediscovering the MSRV itself.
 msrv-analytics:
-    cargo msrv verify -- cargo check --features analytics
+    cargo msrv verify --release-source rust-dist -- cargo check --features analytics
 
 # Check licenses, banned crates, duplicate versions, and dependency sources
 # (see deny.toml).
