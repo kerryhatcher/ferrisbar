@@ -5,7 +5,6 @@ mod context_bar;
 mod cost;
 mod cost_cache;
 mod git;
-#[allow(dead_code)] // wired up in Task 6
 mod heykerry;
 mod layout;
 mod log;
@@ -76,6 +75,32 @@ fn capture_payload(logger: &log::Logger, input: &str) {
     };
     if let Err(e) = std::fs::write(&path, input) {
         logger.log(&log::warn("payload_capture_failed", e.to_string()));
+    }
+}
+
+/// Appends the heykerry line on its own row when enabled and there is
+/// something to show. An unreadable status file is logged and never disturbs
+/// the rest of the render.
+fn append_heykerry_line(
+    output: &mut String,
+    cfg: &config::Config,
+    logger: &log::Logger,
+    session_id: &str,
+) {
+    // A clock before the epoch reads as 0 rather than panicking.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64());
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let (line, diagnostic) = heykerry::line(&cfg.heykerry, home.as_deref(), now);
+    if let Some(msg) = diagnostic {
+        let mut event = log::warn("heykerry_status_unreadable", msg);
+        event.session_id = Some(session_id.to_string());
+        logger.log(&event);
+    }
+    if let Some(line) = line {
+        output.push('\n');
+        output.push_str(&line);
     }
 }
 
@@ -224,6 +249,9 @@ fn log_render_event(
     logger.log(&render);
 }
 
+// `main` is the render pipeline read top to bottom; each stage is already a
+// helper, and splitting it further would only scatter the order of the lines.
+#[allow(clippy::too_many_lines)]
 fn main() {
     let start = std::time::Instant::now();
 
@@ -326,6 +354,7 @@ fn main() {
         output.push('\n');
         output.push_str(&budget);
     }
+    append_heykerry_line(&mut output, &cfg, &logger, &session_id);
 
     let used_pct = payload
         .remaining_percentage()

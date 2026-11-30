@@ -148,7 +148,6 @@ pub struct AnalyticsConfig {
 /// writes. An empty `path` means `~/.local/state/heykerry/statusline.json`;
 /// the default is resolved where the file is read, not here.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-#[allow(dead_code)] // wired up in Task 6
 pub struct HeykerryConfig {
     pub enabled: bool,
     pub path: String,
@@ -296,7 +295,6 @@ pub struct Config {
     pub cost: CostConfig,
     pub budget: BudgetConfig,
     pub analytics: AnalyticsConfig,
-    #[allow(dead_code)] // wired up in Task 6
     pub heykerry: HeykerryConfig,
 }
 
