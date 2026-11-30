@@ -23,7 +23,6 @@ pub struct Alert {
     pub author: String,
     #[serde(rename = "where")]
     pub place: String,
-    pub kind: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -203,7 +202,6 @@ mod tests {
             at: NOW - age,
             author: author.to_string(),
             place: "DM".to_string(),
-            kind: "dm".to_string(),
         }
     }
 
