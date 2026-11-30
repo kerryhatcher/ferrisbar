@@ -414,6 +414,58 @@ const fn start_of_month(now: i64) -> i64 {
     days_from_civil(y, m, 1) * 86_400
 }
 
+/// Pay-for-usage day budget: what is left of the month's dollar budget at the
+/// start of today, split evenly across the days remaining in the UTC month
+/// (today included). On the last day this is simply whatever remains. Today's
+/// own spend is subtracted from `month_spent` so the figure does not shrink as
+/// today's spend grows, which would make the day bar meaningless.
+pub fn usage_day_budget_usd(
+    monthly_budget: f64,
+    month_spent: f64,
+    today_spent: f64,
+    now: i64,
+) -> f64 {
+    let (y, m, d) = civil_from_days(now.div_euclid(86_400));
+    let (next_y, next_m) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    let month_days =
+        u32::try_from(days_from_civil(next_y, next_m, 1) - days_from_civil(y, m, 1)).unwrap_or(31);
+    let days_left = month_days - d + 1;
+    let spent_before_today = (month_spent - today_spent).max(0.0);
+    let remaining = (monthly_budget - spent_before_today).max(0.0);
+    remaining / f64::from(days_left)
+}
+
+/// Pay-for-usage week limit. The week tracks the month: the share of the
+/// month's remaining budget (at the start of today) that falls on the days
+/// left in the week, where the week is cut short at the month's end. Spend
+/// already made this week stays counted, so the limit is that spend plus the
+/// allowance for the rest of the week. Example: a month that ends on a Monday
+/// gives that Monday the whole remainder; on Tuesday the new month's share
+/// covers the six days left in the week.
+pub fn usage_week_budget_usd(
+    monthly_budget: f64,
+    month_spent: f64,
+    today_spent: f64,
+    week_spent: f64,
+    anchor: WeeklyAnchor,
+    now: i64,
+) -> f64 {
+    const DAY: i64 = 86_400;
+    let (y, m, _) = civil_from_days(now.div_euclid(DAY));
+    let (next_y, next_m) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    let month_end = days_from_civil(next_y, next_m, 1) * DAY;
+    let week_end = start_of_week(now, anchor) + 7 * DAY;
+    // Whole days left, counting a partial day as a day: the same count as the
+    // calendar-day figure in `usage_day_budget_usd`.
+    let days_left = |end: i64| u32::try_from(((end - now).max(1) + DAY - 1) / DAY).unwrap_or(31);
+    let month_days = f64::from(days_left(month_end));
+    let week_days = f64::from(days_left(week_end.min(month_end)));
+    let spent_before_today = (month_spent - today_spent).max(0.0);
+    let remaining = (monthly_budget - spent_before_today).max(0.0);
+    let week_before_today = (week_spent - today_spent).max(0.0);
+    week_before_today + remaining * week_days / month_days
+}
+
 /// Start of the rolling 5-hour rate-limit block ending at `now` — unlike the
 /// calendar windows above, this one always slides rather than resetting on
 /// a boundary.
@@ -754,11 +806,16 @@ fn render_pct_window(label: &str, pct: u8, width: u8, display: &DisplayConfig) -
 
 /// Percentage of `limit` that `spent` represents, clamped to fit a `u8` —
 /// spending can run well past the limit, but the bar and label only need to
-/// communicate "how far past", not the exact multiple.
+/// communicate "how far past", not the exact multiple. A zero limit with
+/// spend is an exhausted budget (a dynamic day budget can reach zero), so it
+/// reads as full rather than 0%.
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn pct_of_budget(spent: f64, limit: f64) -> u8 {
-    if limit <= 0.0 || spent <= 0.0 {
+    if spent <= 0.0 {
         return 0;
+    }
+    if limit <= 0.0 {
+        return 100;
     }
     (spent / limit * 100.0).round().clamp(0.0, 255.0) as u8
 }
@@ -793,6 +850,31 @@ fn subscription_line(
         }
     }
     (!segments.is_empty()).then(|| segments.join(&format!(" {DIM}│{RESET} ")))
+}
+
+/// The day and week dollar limits for the current render. Pay-for-usage
+/// derives both from the month's remaining budget; the other modes keep the
+/// fixed `weekly_usd / workdays` day and `weekly_usd` week.
+fn dollar_limits(cfg: &BudgetConfig, payload: &cost_cache::CachePayload) -> (f64, f64) {
+    if cfg.mode != BillingMode::Usage {
+        return (cfg.daily_usd(), cfg.weekly_usd);
+    }
+    let now = now_unix_secs();
+    let day = usage_day_budget_usd(
+        cfg.monthly_usd(),
+        payload.monthly_usd,
+        payload.total_usd,
+        now,
+    );
+    let week = usage_week_budget_usd(
+        cfg.monthly_usd(),
+        payload.monthly_usd,
+        payload.total_usd,
+        payload.weekly_usd,
+        cfg.weekly_anchor,
+        now,
+    );
+    (day, week)
 }
 
 /// The budget-windows line: one mini progress bar per enabled window
@@ -843,11 +925,12 @@ pub fn budget_line(
         .then(|| data_dir.and_then(|d| fresh_same_day_cache(cost_cfg.ttl_seconds, d)))
         .flatten()
     {
+        let (day_limit, week_limit) = dollar_limits(cfg, &payload);
         if cfg.show_daily {
             segments.push(render_budget_window(
                 "day",
                 payload.total_usd,
-                cfg.daily_usd(),
+                day_limit,
                 cfg.bar_width,
                 display,
             ));
@@ -858,7 +941,7 @@ pub fn budget_line(
                     render_budget_window(
                         "wk",
                         payload.weekly_usd,
-                        cfg.weekly_usd,
+                        week_limit,
                         cfg.bar_width,
                         display,
                     )
@@ -1630,8 +1713,17 @@ mod tests {
             plan,
         )
         .unwrap();
-        // Only the dollar weekly bar: 20 of 100 = 20%.
-        assert!(line.contains("20%"), "{line}");
+        // Only the dollar weekly bar, against the week limit that usage mode derives
+        // from the month's remaining budget (not the fixed weekly_usd).
+        let (_, week_limit) = dollar_limits(
+            &BudgetConfig {
+                mode: BillingMode::Usage,
+                ..BudgetConfig::default()
+            },
+            &payload,
+        );
+        let expected = pct_of_budget(payload.weekly_usd, week_limit);
+        assert!(line.contains(&format!("{expected}%")), "{line}");
         assert!(!line.contains("81%"), "{line}");
     }
 
@@ -1640,6 +1732,200 @@ mod tests {
         let first = parse_iso8601_utc("2026-08-01T00:00:00Z").unwrap();
         let mid_month = parse_iso8601_utc("2026-08-27T09:00:00Z").unwrap();
         assert_eq!(start_of_month(mid_month), first);
+    }
+
+    #[test]
+    fn usage_day_budget_splits_the_remaining_month_across_days_left() {
+        let at = |s: &str| parse_iso8601_utc(s).unwrap();
+        // Mid-month: 700 left, 17 days left including the 15th.
+        let mid = usage_day_budget_usd(1000.0, 300.0, 0.0, at("2026-08-15T12:00:00Z"));
+        assert!((mid - 700.0 / 17.0).abs() < 1e-9, "{mid}");
+        // Last day with half the month left: the whole remainder is today's budget.
+        let last = usage_day_budget_usd(1000.0, 500.0, 0.0, at("2026-08-31T12:00:00Z"));
+        assert!((last - 500.0).abs() < 1e-9, "{last}");
+        // First day: the full month spread over all of its days.
+        let first = usage_day_budget_usd(310.0, 0.0, 0.0, at("2026-08-01T00:00:00Z"));
+        assert!((first - 10.0).abs() < 1e-9, "{first}");
+        // Leap February: 28th of 29 days leaves two days.
+        let leap = usage_day_budget_usd(290.0, 0.0, 0.0, at("2028-02-28T12:00:00Z"));
+        assert!((leap - 145.0).abs() < 1e-9, "{leap}");
+        // December rolls over into the next year cleanly.
+        let dec = usage_day_budget_usd(100.0, 0.0, 0.0, at("2026-12-31T23:59:00Z"));
+        assert!((dec - 100.0).abs() < 1e-9, "{dec}");
+    }
+
+    #[test]
+    fn usage_day_budget_excludes_todays_own_spend() {
+        // 600 spent this month, 100 of it today: 500 was left at the start of today.
+        let budget = usage_day_budget_usd(
+            1000.0,
+            600.0,
+            100.0,
+            parse_iso8601_utc("2026-08-31T12:00:00Z").unwrap(),
+        );
+        assert!((budget - 500.0).abs() < 1e-9, "{budget}");
+    }
+
+    #[test]
+    fn usage_day_budget_is_zero_once_the_month_is_overspent() {
+        let budget = usage_day_budget_usd(
+            100.0,
+            150.0,
+            0.0,
+            parse_iso8601_utc("2026-08-20T12:00:00Z").unwrap(),
+        );
+        assert!(budget.abs() < 1e-9, "{budget}");
+    }
+
+    #[test]
+    fn usage_week_budget_tracks_the_month_as_the_week_is_cut_short() {
+        let at = |s: &str| parse_iso8601_utc(s).unwrap();
+        let anchor = WeeklyAnchor::default();
+        // Wednesday mid-month: 700 left, 5 days of the week left, 20 of the month.
+        let mid =
+            usage_week_budget_usd(1000.0, 300.0, 0.0, 0.0, anchor, at("2026-08-12T12:00:00Z"));
+        assert!((mid - 700.0 * 5.0 / 20.0).abs() < 1e-9, "{mid}");
+        // 2026-08-31 is a Monday and the last day of the month: the week is cut
+        // to that one day, so the whole remainder is the week's budget.
+        let monday =
+            usage_week_budget_usd(1000.0, 500.0, 0.0, 0.0, anchor, at("2026-08-31T12:00:00Z"));
+        assert!((monday - 500.0).abs() < 1e-9, "{monday}");
+        // Tuesday, the first of a new month: six days of the week left out of
+        // the month's thirty, so one fifth of the full budget.
+        let tuesday =
+            usage_week_budget_usd(1000.0, 0.0, 0.0, 0.0, anchor, at("2026-09-01T12:00:00Z"));
+        assert!((tuesday - 200.0).abs() < 1e-9, "{tuesday}");
+    }
+
+    #[test]
+    fn usage_week_budget_keeps_spend_already_made_this_week() {
+        let anchor = WeeklyAnchor::default();
+        // Monday, last day of the month: 200 was already spent earlier this
+        // week, so the limit is that spend plus the remaining 500.
+        let limit = usage_week_budget_usd(
+            1000.0,
+            500.0,
+            0.0,
+            200.0,
+            anchor,
+            parse_iso8601_utc("2026-08-31T12:00:00Z").unwrap(),
+        );
+        assert!((limit - 700.0).abs() < 1e-9, "{limit}");
+    }
+
+    #[test]
+    fn exhausted_day_budget_renders_full_not_zero() {
+        assert_eq!(pct_of_budget(3.0, 0.0), 100);
+        assert_eq!(pct_of_budget(0.0, 0.0), 0);
+    }
+
+    #[test]
+    fn week_limit_is_dynamic_only_in_usage_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = cost_cache::CachePayload {
+            date: today_utc_date(now_unix_secs()),
+            total_usd: 10.0,
+            by_model: Vec::new(),
+            weekly_usd: 10.0,
+            monthly_usd: 10.0,
+            block5h_usd: 0.0,
+        };
+        cost_cache::write_cache(dir.path(), &payload).unwrap();
+        let only_week = |mode| BudgetConfig {
+            enabled: true,
+            mode,
+            weekly_usd: 100.0,
+            show_session: false,
+            show_daily: false,
+            show_monthly: false,
+            show_block5h: false,
+            ..BudgetConfig::default()
+        };
+        // Auto keeps the fixed weekly_usd: 10 of 100 = 10%.
+        let auto = budget_line(
+            &only_week(BillingMode::Auto),
+            &CostConfig::default(),
+            &DisplayConfig::default(),
+            Some(dir.path()),
+            None,
+            PlanUsage::default(),
+        )
+        .unwrap();
+        assert!(auto.contains("10%"), "{auto}");
+        // Usage: the limit follows the month's remaining budget (400 for a
+        // 100-a-week anchor), so the 10 spent is not 10% of 100.
+        let usage = budget_line(
+            &only_week(BillingMode::Usage),
+            &CostConfig::default(),
+            &DisplayConfig::default(),
+            Some(dir.path()),
+            None,
+            PlanUsage::default(),
+        )
+        .unwrap();
+        let limit = usage_week_budget_usd(
+            only_week(BillingMode::Usage).monthly_usd(),
+            payload.monthly_usd,
+            payload.total_usd,
+            payload.weekly_usd,
+            WeeklyAnchor::default(),
+            now_unix_secs(),
+        );
+        let expected = pct_of_budget(payload.weekly_usd, limit);
+        assert!(usage.contains(&format!("{expected}%")), "{usage}");
+    }
+
+    #[test]
+    fn day_limit_is_dynamic_only_in_usage_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = cost_cache::CachePayload {
+            date: today_utc_date(now_unix_secs()),
+            total_usd: 10.0,
+            by_model: Vec::new(),
+            weekly_usd: 20.0,
+            monthly_usd: 10.0,
+            block5h_usd: 0.0,
+        };
+        cost_cache::write_cache(dir.path(), &payload).unwrap();
+        let only_day = |mode| BudgetConfig {
+            enabled: true,
+            mode,
+            weekly_usd: 100.0,
+            show_session: false,
+            show_weekly: false,
+            show_monthly: false,
+            show_block5h: false,
+            ..BudgetConfig::default()
+        };
+        // Auto keeps the fixed weekly / workdays figure: 100 / 5 = 20, so 10 is 50%.
+        let auto = budget_line(
+            &only_day(BillingMode::Auto),
+            &CostConfig::default(),
+            &DisplayConfig::default(),
+            Some(dir.path()),
+            None,
+            PlanUsage::default(),
+        )
+        .unwrap();
+        assert!(auto.contains("50%"), "{auto}");
+        // Usage: the limit is the remaining monthly budget split over the days left.
+        let limit = usage_day_budget_usd(
+            only_day(BillingMode::Usage).monthly_usd(),
+            payload.monthly_usd,
+            payload.total_usd,
+            now_unix_secs(),
+        );
+        let expected = pct_of_budget(payload.total_usd, limit);
+        let usage = budget_line(
+            &only_day(BillingMode::Usage),
+            &CostConfig::default(),
+            &DisplayConfig::default(),
+            Some(dir.path()),
+            None,
+            PlanUsage::default(),
+        )
+        .unwrap();
+        assert!(usage.contains(&format!("{expected}%")), "{usage}");
     }
 
     #[test]
@@ -2018,8 +2304,8 @@ mod tests {
         );
         assert_eq!(
             pct_of_budget(5.0, 0.0),
-            0,
-            "a zero limit must not divide by zero"
+            100,
+            "a zero limit with spend is an exhausted budget, shown as full, and must not divide by zero"
         );
     }
 
