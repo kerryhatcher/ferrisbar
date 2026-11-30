@@ -136,8 +136,26 @@ pub fn read_status(path: &Path) -> (Option<Status>, Option<String>) {
             Some(format!("{} is not a JSON object", path.display())),
         );
     }
-    if value.get("version").and_then(serde_json::Value::as_u64) != Some(SUPPORTED_VERSION) {
-        return (None, None);
+    match value.get("version") {
+        Some(v) if v.as_u64() == Some(SUPPORTED_VERSION) => {}
+        Some(v) => {
+            return (
+                None,
+                Some(format!(
+                    "unsupported statusline.json version {v} in {}",
+                    path.display()
+                )),
+            )
+        }
+        None => {
+            return (
+                None,
+                Some(format!(
+                    "unsupported statusline.json version (missing) in {}",
+                    path.display()
+                )),
+            )
+        }
     }
     parse_status(&value).map_or_else(
         || {
@@ -154,21 +172,76 @@ pub fn read_status(path: &Path) -> (Option<Status>, Option<String>) {
 }
 
 /// Bidi overrides, zero-width and other invisible format characters that can
-/// reorder or hide text in a terminal.
+/// reorder or hide text in a terminal (matches the heykerry writer's `clean()`).
 const fn is_invisible_format(c: char) -> bool {
     matches!(
         c,
-        '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+        '\u{AD}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61C}'
+            | '\u{6DD}'
+            | '\u{70F}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202F}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
     )
 }
 
-/// Strips control characters (including escape sequences' ESC) from
-/// untrusted text, then caps it at [`MAX_TEXT_CHARS`] characters.
+/// Combining marks that would stack onto whatever precedes the field.
+const fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{300}'..='\u{36F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
+/// Cleans untrusted text: whitespace controls become one collapsed space
+/// (ends trimmed), other controls and invisible format characters are
+/// dropped, leading combining marks are dropped, and the result is capped at
+/// [`MAX_TEXT_CHARS`] characters.
 fn sanitize(text: &str) -> String {
-    text.chars()
-        .filter(|c| !c.is_control() && !is_invisible_format(*c))
-        .take(MAX_TEXT_CHARS)
-        .collect()
+    let mut out = String::new();
+    let mut count = 0;
+    let mut pending_space = false;
+    for c in text.chars() {
+        if is_invisible_format(c) {
+            continue;
+        }
+        if c.is_whitespace() {
+            pending_space = true;
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        let at_start = out.is_empty();
+        if is_combining_mark(c) && (at_start || pending_space) {
+            continue;
+        }
+        if count >= MAX_TEXT_CHARS {
+            break;
+        }
+        if pending_space && !at_start {
+            out.push(' ');
+            count += 1;
+            if count >= MAX_TEXT_CHARS {
+                break;
+            }
+        }
+        pending_space = false;
+        out.push(c);
+        count += 1;
+    }
+    out
 }
 
 /// Seconds since `then`, clamped so a clock that stepped back reads as 0.
@@ -225,17 +298,31 @@ fn health_text(status: &Status, now: f64) -> Option<String> {
     Some(format!("{YELLOW}heykerry: {reason}{RESET}"))
 }
 
+/// Longest combined length of author, place and age before the fields are
+/// shortened.
+const MAX_ALERT_CHARS: usize = 120;
+/// What `place` shrinks to first when the alert is too wide.
+const SHRUNK_PLACE_CHARS: usize = 20;
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
 fn alert_text(alert: &Alert, now: f64) -> Option<String> {
     let alert_age = age(now, alert.at);
     if alert_age > ALERT_WINDOW_SECS {
         return None;
     }
-    Some(format!(
-        "{BOLD}★ {} · {} · {}{RESET}",
-        sanitize(&alert.author),
-        sanitize(&alert.place),
-        age_label(alert_age)
-    ))
+    let age = age_label(alert_age);
+    let mut author = sanitize(&alert.author);
+    let mut place = sanitize(&alert.place);
+    let width = |a: &str, p: &str| a.chars().count() + p.chars().count() + age.chars().count();
+    if width(&author, &place) > MAX_ALERT_CHARS {
+        place = truncate_chars(&place, SHRUNK_PLACE_CHARS);
+        let room = MAX_ALERT_CHARS.saturating_sub(place.chars().count() + age.chars().count());
+        author = truncate_chars(&author, room);
+    }
+    Some(format!("{BOLD}★ {author} · {place} · {age}{RESET}"))
 }
 
 /// Builds the status segment for `now`, or `None` when there is nothing to
@@ -482,11 +569,69 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_version_is_silent() {
+    fn an_unsupported_or_missing_version_gives_a_diagnostic_and_no_line() {
         let dir = tempdir().unwrap();
-        let path = write(dir.path(), r#"{"version":2,"anything":true}"#);
-        assert_eq!(read_status(&path).1, None);
-        assert!(read_status(&path).0.is_none());
+        for v in [
+            r#""version":2,"#,
+            r#""version":1.0,"#,
+            r#""version":"1","#,
+            r#""version":null,"#,
+            "",
+        ] {
+            let body = format!(r#"{{{v}"heartbeat":0}}"#);
+            let path = write(dir.path(), &body);
+            let (status, diag) = read_status(&path);
+            assert!(status.is_none(), "{body}");
+            let diag = diag.unwrap_or_else(|| panic!("no diagnostic for {body}"));
+            assert!(diag.contains("version"), "{diag}");
+        }
+    }
+
+    #[test]
+    fn extra_invisible_characters_are_removed() {
+        for c in [
+            '\u{2028}',
+            '\u{AD}',
+            '\u{61C}',
+            '\u{E0041}',
+            '\u{FFF9}',
+            '\u{180E}',
+            '\u{206A}',
+        ] {
+            assert_eq!(sanitize(&format!("A{c}B")), "AB", "{c:?}");
+        }
+    }
+
+    #[test]
+    fn leading_combining_marks_are_dropped_but_later_ones_kept() {
+        assert_eq!(sanitize("\u{301}\u{300}Alex"), "Alex");
+        assert_eq!(sanitize("e\u{301}"), "e\u{301}");
+        assert_eq!(sanitize("a \u{301}b"), "a b");
+    }
+
+    #[test]
+    fn whitespace_controls_become_one_space() {
+        assert_eq!(sanitize("Alex\nSmith"), "Alex Smith");
+        assert_eq!(sanitize("\t Alex \r\n\t Smith \n"), "Alex Smith");
+        assert_eq!(sanitize("A\x07B"), "AB");
+    }
+
+    #[test]
+    fn the_alert_segment_is_capped_in_width() {
+        let mut s = status();
+        let long = "\u{4e2d}".repeat(60);
+        s.last_alert = Some(Alert {
+            at: NOW - 1.0,
+            author: long.clone(),
+            place: long,
+        });
+        let out = render(&s, NOW).unwrap();
+        let bare = out.replace(BOLD, "").replace(RESET, "");
+        assert!(bare.chars().count() <= 100, "{}", bare.chars().count());
+        let author = "\u{4e2d}".repeat(60);
+        assert!(bare.contains(&format!("{author} \u{b7} {}", "\u{4e2d}".repeat(20))));
+        assert!(!bare.contains(&"\u{4e2d}".repeat(61)));
+        assert!(bare.ends_with("1s"));
     }
 
     #[test]

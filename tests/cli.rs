@@ -1339,3 +1339,23 @@ fn heykerry_down_is_shown_even_when_an_optional_field_is_malformed() {
         "{stdout:?}"
     );
 }
+
+#[test]
+fn heykerry_unsupported_version_shows_nothing_and_is_logged() {
+    let (mut cmd, home) = isolated();
+    let now = unix_now();
+    write_heykerry_setup(
+        home.path(),
+        &format!(r#"{{"version":2,"heartbeat":{}}}"#, now - 1000.0),
+        true,
+        "[log]\nlevel = \"warn\"\n",
+    );
+
+    let (stdout, ok) = run(&mut cmd, PAYLOAD);
+
+    assert!(ok);
+    assert!(!stdout.contains("heykerry"), "{stdout:?}");
+    let log = fs::read_to_string(log_file(home.path())).unwrap();
+    assert!(log.contains("heykerry_status_unreadable"), "{log}");
+    assert!(log.contains("unsupported"), "{log}");
+}
