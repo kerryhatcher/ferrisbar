@@ -28,6 +28,8 @@ pub struct Payload {
     pub cost: Option<Cost>,
     #[serde(default, deserialize_with = "lenient_option")]
     pub rate_limits: Option<RateLimits>,
+    #[serde(default, deserialize_with = "lenient_option")]
+    pub effort: Option<Effort>,
 }
 
 /// claude.ai Pro/Max plan usage, which Claude Code passes only to
@@ -89,6 +91,12 @@ fn pct_u8(window: Option<&RateWindow>) -> Option<u8> {
     (v.is_finite() && v >= 0.0).then(|| v.round().min(255.0) as u8)
 }
 
+#[derive(Deserialize, Default)]
+pub struct Effort {
+    #[serde(default, deserialize_with = "lenient_option")]
+    pub level: Option<String>,
+}
+
 impl Payload {
     pub fn plan_usage(&self) -> PlanUsage {
         let limits = self.rate_limits.as_ref();
@@ -104,6 +112,22 @@ impl Payload {
             .and_then(|m| m.display_name.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "Claude".to_string())
+    }
+
+    /// The session's reasoning effort level (e.g. "medium"), title-cased for
+    /// display. `None` when absent, empty, or not a recognized string, so
+    /// callers can omit the suffix entirely rather than render "- ".
+    pub fn effort_level(&self) -> Option<String> {
+        self.effort
+            .as_ref()
+            .and_then(|e| e.level.as_ref())
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let mut chars = s.chars();
+                chars.next().map_or_else(String::new, |first| {
+                    first.to_uppercase().collect::<String>() + chars.as_str()
+                })
+            })
     }
 
     pub fn cwd(&self, fallback: &str) -> String {
@@ -156,6 +180,30 @@ impl Payload {
 #[allow(clippy::float_cmp)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn effort_level_title_cases_the_raw_value() {
+        let payload: Payload = serde_json::from_str(r#"{"effort":{"level":"medium"}}"#).unwrap();
+        assert_eq!(payload.effort_level(), Some("Medium".to_string()));
+    }
+
+    #[test]
+    fn effort_level_none_when_missing() {
+        let payload: Payload = serde_json::from_str("{}").unwrap();
+        assert_eq!(payload.effort_level(), None);
+    }
+
+    #[test]
+    fn effort_level_none_when_empty_string() {
+        let payload: Payload = serde_json::from_str(r#"{"effort":{"level":""}}"#).unwrap();
+        assert_eq!(payload.effort_level(), None);
+    }
+
+    #[test]
+    fn effort_level_none_when_wrong_type() {
+        let payload: Payload = serde_json::from_str(r#"{"effort":"not an object"}"#).unwrap();
+        assert_eq!(payload.effort_level(), None);
+    }
 
     #[test]
     fn model_name_defaults_to_claude_when_missing() {
