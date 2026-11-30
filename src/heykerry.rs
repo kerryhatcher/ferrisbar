@@ -78,8 +78,9 @@ const MAX_FILE_BYTES: u64 = 64 * 1024;
 
 /// Reads and parses the status file.
 ///
-/// A missing file and an unknown `version` are silent `(None, None)`; an
-/// unreadable or garbled file yields a diagnostic for the caller to log.
+/// A missing file is silent `(None, None)`; an unsupported or missing
+/// `version`, an unreadable file, or a garbled one yields a diagnostic for the
+/// caller to log.
 pub fn read_status(path: &Path) -> (Option<Status>, Option<String>) {
     // Stat first: opening a FIFO for reading would block until a writer shows
     // up, so anything that is not a regular file is rejected before `open`.
@@ -241,6 +242,8 @@ fn sanitize(text: &str) -> String {
         out.push(c);
         count += 1;
     }
+    // The cap can leave a space (from collapsed whitespace) at the end.
+    out.truncate(out.trim_end().len());
     out
 }
 
@@ -267,11 +270,23 @@ fn age_label(secs: f64) -> String {
     }
 }
 
+/// The first problem that still has text once sanitised.
+fn first_problem(status: &Status) -> Option<String> {
+    status
+        .problems
+        .iter()
+        .map(|p| sanitize(p))
+        .find(|p| !p.is_empty())
+}
+
 fn health_text(status: &Status, now: f64) -> Option<String> {
     let heartbeat_age = age(now, status.heartbeat);
     if heartbeat_age > DOWN_AFTER_SECS {
+        // The writer records why it stopped (`stopped`, `crash:..`, `auth:..`)
+        // before it stops heartbeating, so say so.
+        let reason = first_problem(status).map_or_else(String::new, |p| format!("{p}, "));
         return Some(format!(
-            "{RED}heykerry: down (last seen {} ago){RESET}",
+            "{RED}heykerry: down ({reason}last seen {} ago){RESET}",
             age_label(heartbeat_age)
         ));
     }
@@ -282,19 +297,14 @@ fn health_text(status: &Status, now: f64) -> Option<String> {
     if status.problems.is_empty() && !behind {
         return None;
     }
-    let reason = status
-        .problems
-        .iter()
-        .map(|p| sanitize(p))
-        .find(|p| !p.is_empty())
-        .unwrap_or_else(|| {
-            if status.problems.is_empty() {
-                "behind"
-            } else {
-                "problem"
-            }
-            .to_string()
-        });
+    let reason = first_problem(status).unwrap_or_else(|| {
+        if status.problems.is_empty() {
+            "behind"
+        } else {
+            "problem"
+        }
+        .to_string()
+    });
     Some(format!("{YELLOW}heykerry: {reason}{RESET}"))
 }
 
@@ -617,7 +627,7 @@ mod tests {
     }
 
     #[test]
-    fn the_alert_segment_is_capped_in_width() {
+    fn the_alert_segment_is_capped_in_characters_not_columns() {
         let mut s = status();
         let long = "\u{4e2d}".repeat(60);
         s.last_alert = Some(Alert {
@@ -839,5 +849,56 @@ mod tests {
             render(&s, NOW),
             Some(format!("{YELLOW}heykerry: problem{RESET}"))
         );
+    }
+
+    #[test]
+    fn down_includes_the_writers_stop_reason() {
+        for (problem, expect) in [
+            ("stopped", "stopped"),
+            ("auth:invalid_auth", "auth:invalid_auth"),
+            ("crash:ValueError", "crash:ValueError"),
+        ] {
+            let mut s = status();
+            s.heartbeat = NOW - 600.0;
+            s.problems = vec![problem.to_string()];
+            assert_eq!(
+                render(&s, NOW),
+                Some(format!(
+                    "{RED}heykerry: down ({expect}, last seen 10m ago){RESET}"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn down_with_only_empty_problems_keeps_the_plain_text() {
+        let mut s = status();
+        s.heartbeat = NOW - 600.0;
+        s.problems = vec!["\u{200B}".to_string(), "\n".to_string()];
+        assert_eq!(
+            render(&s, NOW),
+            Some(format!("{RED}heykerry: down (last seen 10m ago){RESET}"))
+        );
+    }
+
+    #[test]
+    fn down_with_a_reason_still_precedes_the_alert() {
+        let mut s = status();
+        s.heartbeat = NOW - 600.0;
+        s.problems = vec!["stopped".to_string()];
+        s.last_alert = Some(alert(120.0, "Alex Smith"));
+        assert_eq!(
+            render(&s, NOW),
+            Some(format!(
+                "{RED}heykerry: down (stopped, last seen 10m ago){RESET} │ {BOLD}★ Alex Smith · DM · 2m{RESET}"
+            ))
+        );
+    }
+
+    #[test]
+    fn sanitize_has_no_trailing_space_at_the_cap() {
+        let text = format!("{} b", "a".repeat(59));
+        let out = sanitize(&text);
+        assert_eq!(out, "a".repeat(59));
     }
 }
