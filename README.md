@@ -355,7 +355,9 @@ those real percentages, so they match `/usage` with nothing to calibrate.
   `wk` percentages and hides the dollar windows (`sess`, `day`, `mo`), since
   those figures are estimates rather than plan quota.
 - `mode = "usage"` is for pay-for-usage (Enterprise/API) billing. It shows
-  only the dollar bars and ignores any plan percentages in the payload.
+  only the `day`, `wk` and `mo` dollar bars. The `sess` and `5h` windows are
+  hidden even when their `show_*` toggles are on, and any plan percentages in
+  the payload are ignored.
 
 The older `plan_limits` boolean still works when `mode` is absent: `false`
 means `usage` and `true` means `auto`. An explicit `mode` always wins.

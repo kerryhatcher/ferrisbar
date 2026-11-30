@@ -797,7 +797,8 @@ fn subscription_line(
 
 /// The budget-windows line: one mini progress bar per enabled window
 /// (session, daily, weekly, monthly, the rolling 5-hour block), or `None`
-/// when the feature is off or no window has anything to show yet. Session
+/// when the feature is off or no window has anything to show yet. Pay-for-usage
+/// mode hides session and 5h regardless of their toggles. Session
 /// comes from the live payload and needs no cache; the other four windows
 /// share the same on-disk aggregate as `daily_chip` (see
 /// `fresh_same_day_cache`), which still returns a same-day cache even
@@ -819,8 +820,13 @@ pub fn budget_line(
         return subscription_line(cfg, display, plan);
     }
     let mut segments = Vec::new();
+    // Pay-for-usage shows only the day, wk and mo dollar bars: the session and
+    // the rolling 5h block are hidden whatever their show_* flags say.
+    let pay_for_usage = cfg.mode == BillingMode::Usage;
+    let show_session = cfg.show_session && !pay_for_usage;
+    let show_block5h = cfg.show_block5h && !pay_for_usage;
 
-    if cfg.show_session {
+    if show_session {
         if let Some(spent) = session_cost_usd {
             segments.push(render_budget_window(
                 "sess",
@@ -832,7 +838,7 @@ pub fn budget_line(
         }
     }
 
-    let needs_cache = cfg.show_daily || cfg.show_weekly || cfg.show_monthly || cfg.show_block5h;
+    let needs_cache = cfg.show_daily || cfg.show_weekly || cfg.show_monthly || show_block5h;
     if let Some(payload) = needs_cache
         .then(|| data_dir.and_then(|d| fresh_same_day_cache(cost_cfg.ttl_seconds, d)))
         .flatten()
@@ -869,7 +875,7 @@ pub fn budget_line(
                 display,
             ));
         }
-        if cfg.show_block5h {
+        if show_block5h {
             segments.push(plan_pct(cfg, plan.five_hour).map_or_else(
                 || {
                     render_budget_window(
@@ -890,7 +896,7 @@ pub fn budget_line(
                 segments.push(render_pct_window("wk", pct, cfg.bar_width, display));
             }
         }
-        if cfg.show_block5h {
+        if show_block5h {
             if let Some(pct) = plan_pct(cfg, plan.five_hour) {
                 segments.push(render_pct_window("5h", pct, cfg.bar_width, display));
             }
@@ -2173,6 +2179,42 @@ mod tests {
         assert!(line.contains("day"));
         assert!(!line.contains("wk"));
         assert!(!line.contains("sess"));
+    }
+
+    #[test]
+    fn usage_mode_hides_session_and_5h_even_with_defaults() {
+        // Pay-for-usage shows only the dollar day/wk/mo bars. Session and the
+        // rolling 5h block are hidden regardless of their show_* flags, and a
+        // cached block5h total must not force the cache read for a 5h bar.
+        let dir = tempfile::tempdir().unwrap();
+        let payload = cost_cache::CachePayload {
+            date: today_utc_date(now_unix_secs()),
+            total_usd: 4.0,
+            by_model: Vec::new(),
+            weekly_usd: 20.0,
+            monthly_usd: 80.0,
+            block5h_usd: 3.0,
+        };
+        cost_cache::write_cache(dir.path(), &payload).unwrap();
+        let cfg = BudgetConfig {
+            enabled: true,
+            mode: BillingMode::Usage,
+            ..BudgetConfig::default()
+        };
+        let line = budget_line(
+            &cfg,
+            &CostConfig::default(),
+            &DisplayConfig::default(),
+            Some(dir.path()),
+            Some(5.0),
+            PlanUsage::default(),
+        )
+        .unwrap();
+        assert!(line.contains("day"), "{line}");
+        assert!(line.contains("wk"), "{line}");
+        assert!(line.contains("mo"), "{line}");
+        assert!(!line.contains("sess"), "{line}");
+        assert!(!line.contains("5h"), "{line}");
     }
 
     #[test]
