@@ -69,7 +69,8 @@ enabled = false  # off by default. Requires ferrisbar to be built with the
 enabled = false  # off by default. When true, ferrisbar reads the small
                  # statusline.json file the heykerry Slack watcher writes and
                  # prints the last VIP alert and the watcher's health.
-path    = ""     # empty means ~/.local/state/heykerry/statusline.json
+path    = ""     # an absolute path; empty means
+                 # ~/.local/state/heykerry/statusline.json
 "#;
 
 pub const MIN_MAX_SIZE_BYTES: u64 = 4096;

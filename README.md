@@ -428,17 +428,19 @@ cross-machine merging of separate `analytics.redb` files.
 
 ### The heykerry line
 
-heykerry is a Slack watcher that
-writes a small `statusline.json` file. ferrisbar can show it as one extra line
-at the bottom: the latest alert, or a warning that the watcher is unhealthy.
-It needs a heykerry release that writes `statusline.json` (format version 1),
+heykerry is a Slack watcher that writes a small `statusline.json` file.
+ferrisbar can show it as one extra line at the bottom: the latest alert, or a
+warning that the watcher is unhealthy. It needs a heykerry release that writes `statusline.json` (format version 1),
 and it is off by default.
 
 ```toml
 [heykerry]
 enabled = true
-path    = ""   # empty means ~/.local/state/heykerry/statusline.json
+path    = ""   # an absolute path; empty means ~/.local/state/heykerry/statusline.json
 ```
+
+`path` must be absolute (a leading `~` is not expanded). Only a regular file
+under 64 KiB is read.
 
 The line shows any of these, joined with `│` when more than one applies, or
 nothing:
@@ -451,7 +453,8 @@ nothing:
   more than five minutes old.
 
 A missing file, or `enabled = false`, adds no line. A file that cannot be read
-or parsed also adds no line; ferrisbar logs a `heykerry_status_unreadable`
+or parsed, is too large, is not a regular file, or a `path` that is not
+absolute also adds no line; ferrisbar logs a `heykerry_status_unreadable`
 warning instead and the rest of the statusline renders as usual.
 
 ### The log

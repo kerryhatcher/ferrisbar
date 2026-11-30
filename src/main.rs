@@ -91,7 +91,9 @@ fn append_heykerry_line(
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64());
-    let home = env::var_os("HOME").map(PathBuf::from);
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| !h.as_os_str().is_empty());
     let (line, diagnostic) = heykerry::line(&cfg.heykerry, home.as_deref(), now);
     if let Some(msg) = diagnostic {
         let mut event = log::warn("heykerry_status_unreadable", msg);

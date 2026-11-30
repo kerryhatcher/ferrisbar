@@ -5,7 +5,7 @@ use crate::config::HeykerryConfig;
 use crate::layout::{BOLD, RED, RESET, YELLOW};
 use serde::Deserialize;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 /// Seconds without a heartbeat before the watcher counts as down.
@@ -34,13 +34,24 @@ pub struct Status {
     pub last_alert: Option<Alert>,
 }
 
+/// Largest status file that is read; at or over this it counts as garbled.
+const MAX_FILE_BYTES: u64 = 64 * 1024;
+
 /// Reads and parses the status file.
 ///
 /// A missing file and an unknown `version` are silent `(None, None)`; an
 /// unreadable or garbled file yields a diagnostic for the caller to log.
 pub fn read_status(path: &Path) -> (Option<Status>, Option<String>) {
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
+    // Stat first: opening a FIFO for reading would block until a writer shows
+    // up, so anything that is not a regular file is rejected before `open`.
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return (
+                None,
+                Some(format!("{} is not a regular file", path.display())),
+            )
+        }
         Err(e) if e.kind() == ErrorKind::NotFound => return (None, None),
         Err(e) => {
             return (
@@ -48,7 +59,29 @@ pub fn read_status(path: &Path) -> (Option<Status>, Option<String>) {
                 Some(format!("could not read {}: {e}", path.display())),
             )
         }
-    };
+    }
+    let mut content = String::new();
+    let read = fs::File::open(path)
+        .and_then(|file| file.take(MAX_FILE_BYTES).read_to_string(&mut content));
+    match read {
+        Ok(n) if (n as u64) < MAX_FILE_BYTES => {}
+        Ok(_) => {
+            return (
+                None,
+                Some(format!(
+                    "{} is larger than {MAX_FILE_BYTES} bytes",
+                    path.display()
+                )),
+            )
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return (None, None),
+        Err(e) => {
+            return (
+                None,
+                Some(format!("could not read {}: {e}", path.display())),
+            )
+        }
+    }
     let value: serde_json::Value = match serde_json::from_str(&content) {
         Ok(value) => value,
         Err(e) => {
@@ -76,11 +109,20 @@ pub fn read_status(path: &Path) -> (Option<Status>, Option<String>) {
     }
 }
 
+/// Bidi overrides, zero-width and other invisible format characters that can
+/// reorder or hide text in a terminal.
+const fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}'
+    )
+}
+
 /// Strips control characters (including escape sequences' ESC) from
 /// untrusted text, then caps it at [`MAX_TEXT_CHARS`] characters.
 fn sanitize(text: &str) -> String {
     text.chars()
-        .filter(|c| !c.is_control())
+        .filter(|c| !c.is_control() && !is_invisible_format(*c))
         .take(MAX_TEXT_CHARS)
         .collect()
 }
@@ -99,7 +141,12 @@ fn age_label(secs: f64) -> String {
     } else if secs < 86400.0 {
         format!("{:.0}h", (secs / 3600.0).floor())
     } else {
-        format!("{:.0}d", (secs / 86400.0).floor())
+        let days = (secs / 86400.0).floor();
+        if days > 999.0 {
+            ">999d".to_string()
+        } else {
+            format!("{days:.0}d")
+        }
     }
 }
 
@@ -111,9 +158,10 @@ fn health_text(status: &Status, now: f64) -> Option<String> {
             age_label(heartbeat_age)
         ));
     }
-    let behind = status
-        .last_poll_ok
-        .is_some_and(|ok| age(now, ok) > 3.0 * status.interval);
+    let behind = status.interval > 0.0
+        && status
+            .last_poll_ok
+            .is_some_and(|ok| age(now, ok) > 3.0 * status.interval);
     if status.problems.is_empty() && !behind {
         return None;
     }
@@ -169,12 +217,23 @@ pub fn line(
         return (None, None);
     }
     let path = if cfg.path.is_empty() {
-        let Some(home) = home else {
+        // An unset, empty or relative HOME must not resolve against the cwd.
+        let Some(home) = home.filter(|h| h.is_absolute()) else {
             return (None, None);
         };
         home.join(".local/state/heykerry/statusline.json")
     } else {
-        PathBuf::from(&cfg.path)
+        let path = PathBuf::from(&cfg.path);
+        if !path.is_absolute() {
+            return (
+                None,
+                Some(format!(
+                    "heykerry path must be absolute: {}",
+                    path.display()
+                )),
+            );
+        }
+        path
     };
     let (status, diagnostic) = read_status(&path);
     (status.and_then(|s| render(&s, now)), diagnostic)
@@ -404,5 +463,104 @@ mod tests {
         assert_eq!(diag, None);
         assert!(out.unwrap().contains("heykerry: unreachable"));
         assert_eq!(line(&cfg, None, NOW), (None, None));
+    }
+
+    #[test]
+    fn an_alert_at_exactly_300_seconds_is_shown_and_301_is_hidden() {
+        let mut s = status();
+        s.last_alert = Some(alert(300.0, "Alex"));
+        assert!(render(&s, NOW).unwrap().contains("Alex"));
+        s.last_alert = Some(alert(301.0, "Alex"));
+        assert_eq!(render(&s, NOW), None);
+    }
+
+    #[test]
+    fn a_61_character_multibyte_author_truncates_to_60_without_panicking() {
+        let mut s = status();
+        s.last_alert = Some(alert(1.0, &"\u{e9}".repeat(61)));
+        let out = render(&s, NOW).unwrap();
+        assert!(out.contains(&"\u{e9}".repeat(60)));
+        assert!(!out.contains(&"\u{e9}".repeat(61)));
+    }
+
+    #[test]
+    fn bidi_and_zero_width_characters_are_removed() {
+        let mut s = status();
+        s.last_alert = Some(alert(1.0, "A\u{202E}le\u{200B}x\u{FEFF}\u{2066}"));
+        let out = render(&s, NOW).unwrap();
+        assert!(out.contains("Alex"));
+        assert!(!out.contains('\u{202E}') && !out.contains('\u{200B}'));
+    }
+
+    #[test]
+    fn huge_ages_are_capped() {
+        assert_eq!(age_label(999.0 * 86400.0), "999d");
+        assert_eq!(age_label(1000.0 * 86400.0), ">999d");
+        let mut s = status();
+        s.heartbeat = -1e300;
+        let out = render(&s, NOW).unwrap();
+        assert!(out.contains(">999d"));
+        assert!(out.len() < 80);
+    }
+
+    #[test]
+    fn a_non_positive_or_non_finite_interval_is_never_behind() {
+        let mut s = status();
+        s.last_poll_ok = Some(NOW - 5000.0);
+        for interval in [0.0, -1.0, f64::NAN, f64::NEG_INFINITY] {
+            s.interval = interval;
+            assert_eq!(render(&s, NOW), None, "interval {interval}");
+        }
+    }
+
+    #[test]
+    fn a_directory_and_an_over_cap_file_give_a_diagnostic() {
+        let dir = tempdir().unwrap();
+        let (st, diag) = read_status(dir.path());
+        assert!(st.is_none() && diag.is_some());
+
+        let pad = " ".repeat(65 * 1024);
+        let big = write(dir.path(), &format!("{GOOD}{pad}"));
+        let (st, diag) = read_status(&big);
+        assert!(st.is_none());
+        assert!(diag.unwrap().contains("larger than"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_gives_a_diagnostic_and_does_not_hang() {
+        let dir = tempdir().unwrap();
+        let fifo = dir.path().join("s.json");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.is_ok_and(|s| s.success()) {
+            eprintln!("skipping: mkfifo unavailable");
+            return;
+        }
+        let (st, diag) = read_status(&fifo);
+        assert!(st.is_none());
+        assert!(diag.unwrap().contains("not a regular file"));
+    }
+
+    #[test]
+    fn an_empty_or_relative_home_is_treated_as_unset() {
+        let cfg = HeykerryConfig {
+            enabled: true,
+            path: String::new(),
+        };
+        assert_eq!(line(&cfg, Some(Path::new("")), NOW), (None, None));
+        assert_eq!(line(&cfg, Some(Path::new("rel")), NOW), (None, None));
+    }
+
+    #[test]
+    fn a_non_absolute_path_gives_a_diagnostic_and_no_line() {
+        for p in ["rel/s.json", "~/s.json"] {
+            let cfg = HeykerryConfig {
+                enabled: true,
+                path: p.to_string(),
+            };
+            let (out, diag) = line(&cfg, Some(Path::new("/home/x")), NOW);
+            assert_eq!(out, None);
+            assert!(diag.unwrap().contains("must be absolute"), "{p}");
+        }
     }
 }

@@ -1266,9 +1266,12 @@ fn heykerry_line_is_absent_when_disabled_or_the_file_is_missing() {
         false,
         "",
     );
+    let baseline = run(&mut command_with_home(home.path()), PAYLOAD).0;
     let (stdout, ok) = run(&mut cmd, PAYLOAD);
     assert!(ok);
     assert!(!stdout.contains("Alex Smith"), "disabled: {stdout:?}");
+    assert!(!stdout.contains("heykerry"), "disabled: {stdout:?}");
+    assert_eq!(stdout.lines().count(), baseline.lines().count());
 
     let (mut cmd, home) = isolated();
     let status = write_heykerry_setup(home.path(), "{}", true, "");
@@ -1280,7 +1283,7 @@ fn heykerry_line_is_absent_when_disabled_or_the_file_is_missing() {
 }
 
 #[test]
-fn a_garbled_status_file_does_not_break_the_rest_of_the_statusline_and_is_logged() {
+fn heykerry_garbled_status_file_does_not_break_the_rest_of_the_statusline_and_is_logged() {
     let (mut cmd, home) = isolated();
     write_heykerry_setup(home.path(), "{ not json", true, "[log]\nlevel = \"warn\"\n");
 
@@ -1291,4 +1294,25 @@ fn a_garbled_status_file_does_not_break_the_rest_of_the_statusline_and_is_logged
     assert!(!stdout.contains("heykerry"), "{stdout:?}");
     let log = fs::read_to_string(log_file(home.path())).unwrap();
     assert!(log.contains("heykerry_status_unreadable"), "{log}");
+}
+
+#[test]
+fn heykerry_empty_home_reads_nothing_relative_to_the_working_directory() {
+    let (mut cmd, home) = isolated();
+    let cwd = tempfile::tempdir().unwrap();
+    let state = cwd.path().join(".local/state/heykerry");
+    fs::create_dir_all(&state).unwrap();
+    let now = unix_now();
+    fs::write(
+        state.join("statusline.json"),
+        heykerry_status_json(now, now - 60.0),
+    )
+    .unwrap();
+    write_heykerry_setup(home.path(), "{}", true, "");
+    cmd.env("HOME", "").current_dir(cwd.path());
+
+    let (stdout, ok) = run(&mut cmd, PAYLOAD);
+
+    assert!(ok);
+    assert!(!stdout.contains("Alex Smith"), "{stdout:?}");
 }
