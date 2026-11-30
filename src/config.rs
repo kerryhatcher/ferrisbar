@@ -64,6 +64,13 @@ show_block5h = true
 enabled = false  # off by default. Requires ferrisbar to be built with the
                   # `analytics` Cargo feature to have any effect — see
                   # README.md's Analytics section.
+
+[heykerry]
+enabled = false  # off by default. When true, ferrisbar reads the small
+                 # statusline.json file the heykerry Slack watcher writes and
+                 # prints the last VIP alert and the watcher's health.
+path    = ""     # an absolute path; empty means
+                 # ~/.local/state/heykerry/statusline.json
 "#;
 
 pub const MIN_MAX_SIZE_BYTES: u64 = 4096;
@@ -136,6 +143,15 @@ impl Default for CostConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AnalyticsConfig {
     pub enabled: bool,
+}
+
+/// Opt-in read of the `statusline.json` file the heykerry Slack watcher
+/// writes. An empty `path` means `~/.local/state/heykerry/statusline.json`;
+/// the default is resolved where the file is read, not here.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HeykerryConfig {
+    pub enabled: bool,
+    pub path: String,
 }
 
 /// When the weekly budget window starts: a weekday, a time of day and a
@@ -280,6 +296,7 @@ pub struct Config {
     pub cost: CostConfig,
     pub budget: BudgetConfig,
     pub analytics: AnalyticsConfig,
+    pub heykerry: HeykerryConfig,
 }
 
 impl Default for LogConfig {
@@ -316,6 +333,7 @@ impl Default for Config {
             cost: CostConfig::default(),
             budget: BudgetConfig::default(),
             analytics: AnalyticsConfig::default(),
+            heykerry: HeykerryConfig::default(),
         }
     }
 }
@@ -457,6 +475,7 @@ pub fn from_toml_str(input: &str) -> (Config, Vec<ParseWarning>) {
         },
         budget: parse_budget(&table),
         analytics: parse_analytics(&table),
+        heykerry: parse_heykerry(&table),
     };
 
     (config, Vec::new())
@@ -518,6 +537,15 @@ fn parse_analytics(table: &toml::Table) -> AnalyticsConfig {
     let defaults = AnalyticsConfig::default();
     AnalyticsConfig {
         enabled: get_bool(analytics, "enabled").unwrap_or(defaults.enabled),
+    }
+}
+
+fn parse_heykerry(table: &toml::Table) -> HeykerryConfig {
+    let heykerry = section(table, "heykerry");
+    let defaults = HeykerryConfig::default();
+    HeykerryConfig {
+        enabled: get_bool(heykerry, "enabled").unwrap_or(defaults.enabled),
+        path: get_string(heykerry, "path").unwrap_or(defaults.path),
     }
 }
 
@@ -1022,6 +1050,36 @@ mod tests {
     fn analytics_partial_block_fills_in_defaults() {
         let (c, _) = from_toml_str("[analytics]\n");
         assert!(!c.analytics.enabled);
+    }
+
+    #[test]
+    fn heykerry_defaults_are_off_with_an_empty_path() {
+        let c = HeykerryConfig::default();
+        assert!(!c.enabled);
+        assert_eq!(c.path, "");
+        assert_eq!(Config::default().heykerry, c);
+    }
+
+    #[test]
+    fn heykerry_values_are_read_from_toml() {
+        let (c, _) = from_toml_str("[heykerry]\nenabled = true\npath = \"/x/s.json\"\n");
+        assert!(c.heykerry.enabled);
+        assert_eq!(c.heykerry.path, "/x/s.json");
+    }
+
+    #[test]
+    fn heykerry_partial_block_fills_in_defaults() {
+        let (c, _) = from_toml_str("[heykerry]\nenabled = true\n");
+        assert!(c.heykerry.enabled);
+        assert_eq!(c.heykerry.path, "");
+        let (c, _) = from_toml_str("[heykerry]\n");
+        assert_eq!(c.heykerry, HeykerryConfig::default());
+    }
+
+    #[test]
+    fn template_includes_heykerry_block() {
+        assert!(TEMPLATE.contains("[heykerry]"));
+        assert!(TEMPLATE.contains("statusline.json"));
     }
 
     #[test]

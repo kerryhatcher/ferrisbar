@@ -1176,3 +1176,186 @@ fn openrouter_without_a_key_fails_fast_and_names_the_variable() {
     assert!(stderr.contains("OPENROUTER_API_KEY"), "{stderr}");
     assert_eq!(output.stdout.len(), 0);
 }
+
+fn unix_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64()
+}
+
+/// Writes `config.toml` (the `[heykerry]` block plus any `extra` TOML) and a
+/// status file under `home`, returning the status file's path.
+fn write_heykerry_setup(home: &Path, status_json: &str, enabled: bool, extra: &str) -> PathBuf {
+    let dir = config_dir(home);
+    fs::create_dir_all(&dir).unwrap();
+    let status = home.join("s.json");
+    fs::write(&status, status_json).unwrap();
+    fs::write(
+        dir.join("config.toml"),
+        format!(
+            "{extra}\n[heykerry]\nenabled = {enabled}\npath = \"{}\"\n",
+            escape_for_string_literal(&status)
+        ),
+    )
+    .unwrap();
+    status
+}
+
+fn heykerry_status_json(heartbeat: f64, alert_at: f64) -> String {
+    format!(
+        r#"{{"version":1,"heartbeat":{heartbeat},"last_poll_ok":{heartbeat},"interval":30.0,"notifier":null,"problems":[],"last_alert":{{"at":{alert_at},"author":"Alex Smith","where":"DM","kind":"dm"}}}}"#
+    )
+}
+
+#[test]
+fn heykerry_line_is_the_last_line_when_an_alert_is_recent() {
+    let (mut cmd, home) = isolated();
+    let now = unix_now();
+    let baseline = run(&mut command_with_home(home.path()), PAYLOAD).0;
+    write_heykerry_setup(
+        home.path(),
+        &heykerry_status_json(now, now - 60.0),
+        true,
+        "",
+    );
+
+    let (stdout, ok) = run(&mut cmd, PAYLOAD);
+
+    assert!(ok);
+    let last = stdout.lines().last().unwrap();
+    assert!(
+        last.contains("Alex Smith") && last.contains("DM"),
+        "{stdout:?}"
+    );
+    let earlier: Vec<&str> = stdout.lines().collect();
+    let earlier = &earlier[..earlier.len() - 1];
+    assert_eq!(
+        earlier.join("\n"),
+        baseline,
+        "earlier lines must be unchanged"
+    );
+}
+
+#[test]
+fn heykerry_line_reports_down_for_a_stale_heartbeat() {
+    let (mut cmd, home) = isolated();
+    let now = unix_now();
+    write_heykerry_setup(
+        home.path(),
+        &heykerry_status_json(now - 1000.0, now - 2000.0),
+        true,
+        "",
+    );
+
+    let (stdout, ok) = run(&mut cmd, PAYLOAD);
+
+    assert!(ok);
+    let last = stdout.lines().last().unwrap();
+    assert!(last.contains("heykerry: down"), "{stdout:?}");
+    assert!(!last.contains("Alex Smith"), "{stdout:?}");
+}
+
+#[test]
+fn heykerry_line_is_absent_when_disabled_or_the_file_is_missing() {
+    let now = unix_now();
+    let (mut cmd, home) = isolated();
+    write_heykerry_setup(
+        home.path(),
+        &heykerry_status_json(now, now - 60.0),
+        false,
+        "",
+    );
+    let baseline = run(&mut command_with_home(home.path()), PAYLOAD).0;
+    let (stdout, ok) = run(&mut cmd, PAYLOAD);
+    assert!(ok);
+    assert!(!stdout.contains("Alex Smith"), "disabled: {stdout:?}");
+    assert!(!stdout.contains("heykerry"), "disabled: {stdout:?}");
+    assert_eq!(stdout.lines().count(), baseline.lines().count());
+
+    let (mut cmd, home) = isolated();
+    let status = write_heykerry_setup(home.path(), "{}", true, "");
+    fs::remove_file(status).unwrap();
+    let (stdout, ok) = run(&mut cmd, PAYLOAD);
+    assert!(ok);
+    assert!(!stdout.contains("heykerry"), "missing: {stdout:?}");
+    assert!(!stdout.contains("Alex Smith"), "missing: {stdout:?}");
+}
+
+#[test]
+fn heykerry_garbled_status_file_does_not_break_the_rest_of_the_statusline_and_is_logged() {
+    let (mut cmd, home) = isolated();
+    write_heykerry_setup(home.path(), "{ not json", true, "[log]\nlevel = \"warn\"\n");
+
+    let (stdout, ok) = run(&mut cmd, PAYLOAD);
+
+    assert!(ok);
+    assert!(stdout.contains("Claude"), "{stdout:?}");
+    assert!(!stdout.contains("heykerry"), "{stdout:?}");
+    let log = fs::read_to_string(log_file(home.path())).unwrap();
+    assert!(log.contains("heykerry_status_unreadable"), "{log}");
+}
+
+#[test]
+fn heykerry_empty_home_reads_nothing_relative_to_the_working_directory() {
+    let (mut cmd, home) = isolated();
+    let cwd = tempfile::tempdir().unwrap();
+    let state = cwd.path().join(".local/state/heykerry");
+    fs::create_dir_all(&state).unwrap();
+    let now = unix_now();
+    fs::write(
+        state.join("statusline.json"),
+        heykerry_status_json(now, now - 60.0),
+    )
+    .unwrap();
+    write_heykerry_setup(home.path(), "{}", true, "");
+    cmd.env("HOME", "").current_dir(cwd.path());
+
+    let (stdout, ok) = run(&mut cmd, PAYLOAD);
+
+    assert!(ok);
+    assert!(!stdout.contains("Alex Smith"), "{stdout:?}");
+}
+
+#[test]
+fn heykerry_down_is_shown_even_when_an_optional_field_is_malformed() {
+    let (mut cmd, home) = isolated();
+    let now = unix_now();
+    let stale = now - 1000.0;
+    write_heykerry_setup(
+        home.path(),
+        &format!(
+            r#"{{"version":1,"heartbeat":{stale},"problems":[7],"last_alert":{{"at":{stale},"author":null,"where":"DM","kind":"dm"}}}}"#
+        ),
+        true,
+        "",
+    );
+
+    let (stdout, ok) = run(&mut cmd, PAYLOAD);
+
+    assert!(ok);
+    assert!(
+        stdout.lines().last().unwrap().contains("heykerry: down"),
+        "{stdout:?}"
+    );
+}
+
+#[test]
+fn heykerry_unsupported_version_shows_nothing_and_is_logged() {
+    let (mut cmd, home) = isolated();
+    let now = unix_now();
+    write_heykerry_setup(
+        home.path(),
+        &format!(r#"{{"version":2,"heartbeat":{}}}"#, now - 1000.0),
+        true,
+        "[log]\nlevel = \"warn\"\n",
+    );
+
+    let (stdout, ok) = run(&mut cmd, PAYLOAD);
+
+    assert!(ok);
+    assert!(!stdout.contains("heykerry"), "{stdout:?}");
+    let log = fs::read_to_string(log_file(home.path())).unwrap();
+    assert!(log.contains("heykerry_status_unreadable"), "{log}");
+    assert!(log.contains("unsupported"), "{log}");
+}

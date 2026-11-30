@@ -426,6 +426,50 @@ Recording only ever looks at the current and previous UTC day — there is
 no backfill of history from before the feature was enabled, and no
 cross-machine merging of separate `analytics.redb` files.
 
+### The heykerry line
+
+heykerry is a Slack watcher that writes a small `statusline.json` file.
+ferrisbar can show it as one extra line at the bottom: the latest alert, or a
+warning that the watcher is unhealthy. It needs a heykerry release that
+writes `statusline.json` (format version 1), and it is off by default.
+
+```toml
+[heykerry]
+enabled = true
+path    = ""   # an absolute path; empty means ~/.local/state/heykerry/statusline.json
+```
+
+`path` must be absolute (a leading `~` is not expanded). Only a regular file
+under 64 KiB is read. On Unix the file is opened non-blocking and the
+regular-file check is repeated on the open handle, so a FIFO swapped in at the
+last moment cannot stall a render; other platforms keep the narrow window
+between the check and the open.
+
+The line shows any of these, joined with `│` when more than one applies, or
+nothing:
+
+- **An alert**, bold, for five minutes after it arrives:
+  `★ Alex Smith · DM · 1m`. The age is how long ago the alert came in.
+- **Yellow `heykerry: <reason>`** when the watcher reports a problem or has
+  not polled successfully for three intervals.
+- **Red `heykerry: down (last seen 12m ago)`** when the watcher's heartbeat is
+  more than five minutes old. If the watcher recorded why it stopped, the
+  reason comes first: `down (stopped, last seen 12m ago)`. The writer's reason
+  keys are `stopped` (clean shutdown), `crash:<name>`, `auth:<code>` and
+  `unreachable`.
+
+The line stays down until the watcher restarts, or `heykerry service
+uninstall` removes the file. To clear it by hand, delete the status file or set
+`enabled = false`.
+
+A missing file, or `enabled = false`, adds no line. With no `HOME` and an
+empty `path` there is nothing to read, so there is no line and no diagnostic
+(by design). A file that is present but cannot be read or parsed, is too large,
+is not a regular file, has a missing or unsupported `version`, or a `path` that
+is not absolute also adds no line; ferrisbar logs a
+`heykerry_status_unreadable` warning instead and the rest of the statusline
+renders as usual.
+
 ### The log
 
 One JSON object per line, at `<data dir>/logs/ferrisbar.jsonl`:
