@@ -5,6 +5,8 @@ mod context_bar;
 mod cost;
 mod cost_cache;
 mod git;
+#[allow(dead_code)] // wired up in Task 6
+mod heykerry;
 mod layout;
 mod log;
 mod openrouter;
