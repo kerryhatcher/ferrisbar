@@ -330,7 +330,16 @@ of a $ limit you've spent. It's **off by default** (`enabled = false`) —
 `weekly_usd` and the rest are placeholders, not your real plan limits, until
 you set them. `weekly_usd` is the anchor: `daily = weekly_usd / workdays` and
 `monthly = weekly_usd × 4` derive from it automatically, so raising your
-weekly number raises daily and monthly too. `session_usd` and `block5h_usd`
+weekly number raises daily and monthly too. In `mode = "usage"` the day bar
+is instead dynamic: the month's remaining budget (`monthly` minus month-to-date
+spend, not counting today) split evenly across the days left in the UTC month,
+today included. Late in the month the day limit therefore tracks what is left,
+and on the last day it is the full remainder. The week bar is dynamic too: its
+limit is this week's spend so far plus the day budget times the days left in
+the week, with the week cut short at the month's end. So a month that ends on
+a Monday gives that Monday the whole remainder, and the week shrinks by a day
+each day after. Other modes keep the fixed `weekly_usd / workdays` and
+`weekly_usd`. `session_usd` and `block5h_usd`
 are set independently since neither is a natural fraction of a week —
 `block5h_usd` in particular is worth setting to match your actual Claude plan
 limit, since the rolling 5-hour window it tracks is the one that predicts

@@ -38,13 +38,16 @@ breakdown_min_usd = 0.005  # per-model entries below this are folded into the
 [budget]
 enabled      = false  # off by default: the $ limits below are placeholders,
                         # not your real plan limits
-weekly_usd   = 100.0   # anchor budget; daily and monthly derive from it
+weekly_usd   = 100.0   # anchor budget; monthly derives from it (x4). Daily is
+                        #   weekly/workdays, except in mode = "usage", where day and
+                        #   week track the month's remaining budget over the days left
 workdays     = 5       # divisor for the derived daily budget (weekly/workdays)
 session_usd  = 5.0      # explicit: a single session has no natural week fraction
 block5h_usd  = 15.0     # explicit: the rolling 5-hour rate-limit window
 mode         = "auto"   # "subscription": Pro/Max — only the plan's real 5h and weekly %,
                         #   no $ bars. "usage": Enterprise/API — day/wk/mo $ bars only;
-                        #   session and 5h are hidden.
+                        #   session and 5h are hidden, and the day limit is dynamic
+                        #   (remaining monthly budget / days left).
                         #   "auto": plan % where Claude Code sends it, else $ budgets
 weekly_reset_day        = "mon"    # when your plan's week rolls over (mon..sun)
 weekly_reset_time       = "00:00"  # ...at this local time, 24h HH:MM
