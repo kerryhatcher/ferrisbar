@@ -76,6 +76,58 @@ fn parse_status(value: &serde_json::Value) -> Option<Status> {
 /// Largest status file that is read; at or over this it counts as garbled.
 const MAX_FILE_BYTES: u64 = 64 * 1024;
 
+/// `O_NONBLOCK` on Linux and Android. Hard-coded because ferrisbar has no
+/// `libc` dependency by design (CLAUDE.md allows only four runtime crates).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const O_NONBLOCK: i32 = 0o4000;
+
+/// `O_NONBLOCK` on macOS, iOS and the BSDs. Hard-coded for the same reason:
+/// no `libc` dependency by design.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly"
+))]
+const O_NONBLOCK: i32 = 0x0004;
+
+/// Opens `path` for reading without ever blocking, then requires the open
+/// handle to be a regular file, so a FIFO swapped in after the caller's
+/// pre-check cannot stall a render. On unix targets without a known
+/// `O_NONBLOCK` value this is a plain open plus the handle check.
+fn open_regular_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(all(
+        unix,
+        any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "not a regular file",
+        ))
+    }
+}
+
 /// Reads and parses the status file.
 ///
 /// A missing file is silent `(None, None)`; an unsupported or missing
@@ -101,7 +153,7 @@ pub fn read_status(path: &Path) -> (Option<Status>, Option<String>) {
         }
     }
     let mut content = String::new();
-    let read = fs::File::open(path)
+    let read = open_regular_file(path)
         .and_then(|file| file.take(MAX_FILE_BYTES).read_to_string(&mut content));
     match read {
         Ok(n) if (n as u64) < MAX_FILE_BYTES => {}
@@ -742,7 +794,7 @@ mod tests {
             eprintln!("skipping: mkfifo unavailable");
             return;
         }
-        let (st, diag) = read_status(&fifo);
+        let (st, diag) = within_five_seconds(move || read_status(&fifo));
         assert!(st.is_none());
         assert!(diag.unwrap().contains("not a regular file"));
     }
@@ -900,5 +952,56 @@ mod tests {
         let text = format!("{} b", "a".repeat(59));
         let out = sanitize(&text);
         assert_eq!(out, "a".repeat(59));
+    }
+
+    /// Runs `f` on a thread and fails the test, rather than hanging the suite,
+    /// if it has not finished within five seconds.
+    #[cfg(unix)]
+    fn within_five_seconds<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("call blocked: a FIFO must never stall the render")
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) -> bool {
+        std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_a_swapped_in_fifo_neither_blocks_nor_succeeds() {
+        // The seam: `open_regular_file` is what runs after the stat check, so
+        // calling it on a FIFO simulates the swap in that window.
+        let dir = tempdir().unwrap();
+        let fifo = dir.path().join("s.json");
+        if !make_fifo(&fifo) {
+            eprintln!("skipping: mkfifo unavailable");
+            return;
+        }
+        let result = within_five_seconds(move || open_regular_file(&fifo).map(|_| ()));
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("not a regular file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_regular_file_still_opens_and_reads_through_the_seam() {
+        let dir = tempdir().unwrap();
+        let path = write(dir.path(), GOOD);
+        let mut content = String::new();
+        open_regular_file(&path)
+            .unwrap()
+            .read_to_string(&mut content)
+            .unwrap();
+        assert_eq!(content, GOOD);
     }
 }

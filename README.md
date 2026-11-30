@@ -440,9 +440,10 @@ path    = ""   # an absolute path; empty means ~/.local/state/heykerry/statuslin
 ```
 
 `path` must be absolute (a leading `~` is not expanded). Only a regular file
-under 64 KiB is read. The check is stat-then-open, so a path swapped to a FIFO
-in that window could stall one render; that takes write access to the
-owner-only state directory.
+under 64 KiB is read. On Unix the file is opened non-blocking and the
+regular-file check is repeated on the open handle, so a FIFO swapped in at the
+last moment cannot stall a render; other platforms keep the narrow window
+between the check and the open.
 
 The line shows any of these, joined with `│` when more than one applies, or
 nothing:
