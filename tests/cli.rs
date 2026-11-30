@@ -1316,3 +1316,26 @@ fn heykerry_empty_home_reads_nothing_relative_to_the_working_directory() {
     assert!(ok);
     assert!(!stdout.contains("Alex Smith"), "{stdout:?}");
 }
+
+#[test]
+fn heykerry_down_is_shown_even_when_an_optional_field_is_malformed() {
+    let (mut cmd, home) = isolated();
+    let now = unix_now();
+    let stale = now - 1000.0;
+    write_heykerry_setup(
+        home.path(),
+        &format!(
+            r#"{{"version":1,"heartbeat":{stale},"problems":[7],"last_alert":{{"at":{stale},"author":null,"where":"DM","kind":"dm"}}}}"#
+        ),
+        true,
+        "",
+    );
+
+    let (stdout, ok) = run(&mut cmd, PAYLOAD);
+
+    assert!(ok);
+    assert!(
+        stdout.lines().last().unwrap().contains("heykerry: down"),
+        "{stdout:?}"
+    );
+}

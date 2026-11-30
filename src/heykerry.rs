@@ -3,7 +3,6 @@
 
 use crate::config::HeykerryConfig;
 use crate::layout::{BOLD, RED, RESET, YELLOW};
-use serde::Deserialize;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -17,21 +16,61 @@ const MAX_TEXT_CHARS: usize = 60;
 /// The only `statusline.json` format version understood.
 const SUPPORTED_VERSION: u64 = 1;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 pub struct Alert {
     pub at: f64,
     pub author: String,
-    #[serde(rename = "where")]
     pub place: String,
 }
 
-#[derive(Debug, Deserialize)]
+/// Only `heartbeat` is required; every other field degrades on its own so one
+/// bad optional field never hides the "down" state.
+#[derive(Debug)]
 pub struct Status {
     pub heartbeat: f64,
     pub last_poll_ok: Option<f64>,
+    /// `0.0` when missing or unusable, which disables the "behind" check.
     pub interval: f64,
     pub problems: Vec<String>,
     pub last_alert: Option<Alert>,
+}
+
+fn finite(value: Option<&serde_json::Value>) -> Option<f64> {
+    value
+        .and_then(serde_json::Value::as_f64)
+        .filter(|n| n.is_finite())
+}
+
+fn parse_alert(value: Option<&serde_json::Value>) -> Option<Alert> {
+    let obj = value?.as_object()?;
+    Some(Alert {
+        at: finite(obj.get("at"))?,
+        author: obj.get("author")?.as_str()?.to_string(),
+        place: obj.get("where")?.as_str()?.to_string(),
+    })
+}
+
+/// Builds a [`Status`] from a JSON object, or `None` without a numeric
+/// `heartbeat`.
+fn parse_status(value: &serde_json::Value) -> Option<Status> {
+    Some(Status {
+        heartbeat: finite(value.get("heartbeat"))?,
+        last_poll_ok: finite(value.get("last_poll_ok")),
+        interval: finite(value.get("interval"))
+            .filter(|n| *n > 0.0)
+            .unwrap_or(0.0),
+        problems: value
+            .get("problems")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        last_alert: parse_alert(value.get("last_alert")),
+    })
 }
 
 /// Largest status file that is read; at or over this it counts as garbled.
@@ -100,13 +139,18 @@ pub fn read_status(path: &Path) -> (Option<Status>, Option<String>) {
     if value.get("version").and_then(serde_json::Value::as_u64) != Some(SUPPORTED_VERSION) {
         return (None, None);
     }
-    match serde_json::from_value::<Status>(value) {
-        Ok(status) => (Some(status), None),
-        Err(e) => (
-            None,
-            Some(format!("could not parse {}: {e}", path.display())),
-        ),
-    }
+    parse_status(&value).map_or_else(
+        || {
+            (
+                None,
+                Some(format!(
+                    "could not parse {}: missing or non-numeric heartbeat",
+                    path.display()
+                )),
+            )
+        },
+        |status| (Some(status), None),
+    )
 }
 
 /// Bidi overrides, zero-width and other invisible format characters that can
@@ -167,10 +211,17 @@ fn health_text(status: &Status, now: f64) -> Option<String> {
     }
     let reason = status
         .problems
-        .first()
+        .iter()
         .map(|p| sanitize(p))
-        .filter(|p| !p.is_empty())
-        .unwrap_or_else(|| "behind".to_string());
+        .find(|p| !p.is_empty())
+        .unwrap_or_else(|| {
+            if status.problems.is_empty() {
+                "behind"
+            } else {
+                "problem"
+            }
+            .to_string()
+        });
     Some(format!("{YELLOW}heykerry: {reason}{RESET}"))
 }
 
@@ -562,5 +613,86 @@ mod tests {
             assert_eq!(out, None);
             assert!(diag.unwrap().contains("must be absolute"), "{p}");
         }
+    }
+
+    fn parse(json: &str) -> Option<Status> {
+        parse_status(&serde_json::from_str(json).unwrap())
+    }
+
+    #[test]
+    fn a_null_author_still_shows_the_down_state() {
+        let s = parse(
+            r#"{"version":1,"heartbeat":0,"last_alert":{"at":1,"author":null,"where":"DM"}}"#,
+        )
+        .unwrap();
+        assert!(s.last_alert.is_none());
+        assert!(render(&s, NOW).unwrap().contains("heykerry: down"));
+    }
+
+    #[test]
+    fn non_string_problems_are_skipped() {
+        let s =
+            parse(r#"{"version":1,"heartbeat":999999,"problems":[5,"unreachable",null]}"#).unwrap();
+        assert_eq!(
+            render(&s, NOW),
+            Some(format!("{YELLOW}heykerry: unreachable{RESET}"))
+        );
+        let s = parse(r#"{"version":1,"heartbeat":999999,"problems":"x"}"#).unwrap();
+        assert_eq!(s.problems, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_wrong_typed_last_alert_shows_no_alert_but_still_the_health() {
+        for alert in [
+            "5",
+            "null",
+            "[]",
+            r#"{"at":"x","author":"A","where":"DM"}"#,
+            r#"{"at":1,"author":"A"}"#,
+        ] {
+            let json = format!(r#"{{"version":1,"heartbeat":0,"last_alert":{alert}}}"#);
+            let s = parse(&json).unwrap();
+            assert!(s.last_alert.is_none(), "{alert}");
+            assert!(render(&s, NOW).unwrap().contains("down"), "{alert}");
+        }
+    }
+
+    #[test]
+    fn bad_optional_numbers_degrade_to_no_behind_check() {
+        let s =
+            parse(r#"{"version":1,"heartbeat":999999,"last_poll_ok":"x","interval":"y"}"#).unwrap();
+        assert_eq!((s.last_poll_ok, s.interval), (None, 0.0));
+        assert_eq!(render(&s, NOW), None);
+        let s =
+            parse(r#"{"version":1,"heartbeat":999999,"last_poll_ok":1,"interval":-5}"#).unwrap();
+        assert_eq!(render(&s, NOW), None);
+    }
+
+    #[test]
+    fn a_missing_or_string_heartbeat_gives_the_diagnostic() {
+        let dir = tempdir().unwrap();
+        for body in [
+            r#"{"version":1}"#,
+            r#"{"version":1,"heartbeat":"1"}"#,
+            r#"{"version":1,"heartbeat":null}"#,
+        ] {
+            let (st, diag) = read_status(&write(dir.path(), body));
+            assert!(st.is_none() && diag.is_some(), "{body}");
+        }
+    }
+
+    #[test]
+    fn empty_problems_are_skipped_and_never_shown_as_behind() {
+        let mut s = status();
+        s.problems = vec!["\u{200B}".to_string(), "real".to_string()];
+        assert_eq!(
+            render(&s, NOW),
+            Some(format!("{YELLOW}heykerry: real{RESET}"))
+        );
+        s.problems = vec!["\x07".to_string()];
+        assert_eq!(
+            render(&s, NOW),
+            Some(format!("{YELLOW}heykerry: problem{RESET}"))
+        );
     }
 }
