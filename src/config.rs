@@ -43,7 +43,8 @@ workdays     = 5       # divisor for the derived daily budget (weekly/workdays)
 session_usd  = 5.0      # explicit: a single session has no natural week fraction
 block5h_usd  = 15.0     # explicit: the rolling 5-hour rate-limit window
 mode         = "auto"   # "subscription": Pro/Max — only the plan's real 5h and weekly %,
-                        #   no $ bars. "usage": Enterprise/API — $ budgets only.
+                        #   no $ bars. "usage": Enterprise/API — day/wk/mo $ bars only;
+                        #   session and 5h are hidden.
                         #   "auto": plan % where Claude Code sends it, else $ budgets
 weekly_reset_day        = "mon"    # when your plan's week rolls over (mon..sun)
 weekly_reset_time       = "00:00"  # ...at this local time, 24h HH:MM
@@ -184,8 +185,9 @@ pub enum BillingMode {
     /// Pro/Max: only the plan's own 5h and weekly percentages. Dollar windows
     /// are hidden because no dollar figure here is a plan quota.
     Subscription,
-    /// Pay-for-usage (Enterprise / API): dollar budgets only. Plan percentages
-    /// in the payload are ignored.
+    /// Pay-for-usage (Enterprise / API): only the day, wk and mo dollar bars.
+    /// Session and the 5h block are hidden, and plan percentages in the
+    /// payload are ignored.
     Usage,
 }
 
