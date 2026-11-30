@@ -261,9 +261,10 @@ fn main() {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let cwd = payload.cwd(&process_cwd);
+    let model_name = payload.model_name();
     let model = payload.effort_level().map_or_else(
-        || payload.model_name(),
-        |effort| format!("{} - {effort}", payload.model_name()),
+        || model_name.clone(),
+        |effort| format!("{model_name} - {effort}"),
     );
     let session_id = payload.session_id();
 

@@ -91,6 +91,10 @@ fn pct_u8(window: Option<&RateWindow>) -> Option<u8> {
     (v.is_finite() && v >= 0.0).then(|| v.round().min(255.0) as u8)
 }
 
+/// The `effort` object Claude Code includes in the statusline payload, e.g.
+/// `{"effort":{"level":"medium"}}`. Documented at
+/// <https://code.claude.com/docs/en/statusline>; absent when the model does
+/// not support the effort parameter.
 #[derive(Deserialize, Default)]
 pub struct Effort {
     #[serde(default, deserialize_with = "lenient_option")]
