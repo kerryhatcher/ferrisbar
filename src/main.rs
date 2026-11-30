@@ -261,7 +261,11 @@ fn main() {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     let cwd = payload.cwd(&process_cwd);
-    let model = payload.model_name();
+    let model_name = payload.model_name();
+    let model = payload.effort_level().map_or_else(
+        || model_name.clone(),
+        |effort| format!("{model_name} - {effort}"),
+    );
     let session_id = payload.session_id();
 
     let acw: f64 = env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW")

@@ -148,6 +148,31 @@ fn minimal_payload_shows_model_and_dirname_only() {
 }
 
 #[test]
+fn effort_level_is_appended_to_the_model_name() {
+    let payload = r#"{"model":{"display_name":"Sonnet"},"workspace":{"current_dir":"/tmp/myproject"},"effort":{"level":"medium"}}"#;
+    let empty_todos = tempfile::tempdir().unwrap();
+    let out = run_with_env(
+        payload,
+        &[("CLAUDE_CONFIG_DIR", empty_todos.path().to_str().unwrap())],
+    );
+    assert_eq!(
+        out,
+        "\x1b[2mmyproject\x1b[0m │ \x1b[2mSonnet - Medium\x1b[0m"
+    );
+}
+
+#[test]
+fn wrong_typed_effort_leaves_the_model_name_unchanged() {
+    let payload = r#"{"model":{"display_name":"Sonnet"},"workspace":{"current_dir":"/tmp/myproject"},"effort":"not an object"}"#;
+    let empty_todos = tempfile::tempdir().unwrap();
+    let out = run_with_env(
+        payload,
+        &[("CLAUDE_CONFIG_DIR", empty_todos.path().to_str().unwrap())],
+    );
+    assert_eq!(out, "\x1b[2mmyproject\x1b[0m │ \x1b[2mSonnet\x1b[0m");
+}
+
+#[test]
 fn capture_payload_env_writes_the_raw_stdin_to_the_named_file() {
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("captured.json");
